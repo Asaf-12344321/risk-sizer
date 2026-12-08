@@ -1358,6 +1358,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--set-stop", action="append", default=[], metavar="TICKER=PRICE",
                     help="record the stop actually placed at the broker (use once to sync)")
     ap.add_argument("--json", action="store_true", help="print decisions as JSON")
+    ap.add_argument("--sync-only", action="store_true",
+                    help="only copy the portfolio bot's holdings into the positions (see portfolio_sync.py), then stop")
     ap.add_argument("--notify-failure", action="store_true",
                     help="send a 'job failed' Telegram message (used by the systemd OnFailure unit)")
     a = ap.parse_args(argv)
@@ -1382,6 +1384,28 @@ def main(argv: list[str] | None = None) -> int:
             print("\n\n".join(msgs))
         printed.extend(msgs)
 
+    # First: copy the portfolio bot's holdings into the positions.  A sync problem must never stop the stop review.
+    try:
+        import portfolio_sync
+        plan = portfolio_sync.sync(a.db, dry_run=a.dry_run)
+        note = portfolio_sync.format_message(plan) if plan else None
+        if note and a.dry_run:
+            print("[dry run] " + note.replace("<b>", "").replace("</b>", ""))
+        elif note:
+            try:
+                send([note])
+            except Exception as exc:
+                print(f"sync notice not sent: {exc}", file=sys.stderr)
+    except Exception as exc:
+        print(f"portfolio sync failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        if not a.dry_run and token and chat:
+            try:
+                send([f"⚠️ Could not sync your positions from the portfolio bot ({type(exc).__name__}). "
+                      "The stop review ran on the positions Risk Sizer already had."])
+            except Exception:
+                pass
+    if a.sync_only:
+        return 0
     decisions, asof = run(a.db, dry_run=a.dry_run, overrides_stop=manual, force=a.force,
                           send=send, quiet=quiet)
     if not decisions:
