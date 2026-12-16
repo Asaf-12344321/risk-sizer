@@ -4,16 +4,20 @@ const { boot, ck, report } = require('./lib');
 const CAP = +(process.env.QA_CAPITAL || 100000), RISK = +(process.env.QA_RISK || 1300);
 const t = boot();
 const q = t.quotes();
-const rows = [];
-for (const [sym, v] of Object.entries(q)) {
-  if (!(v.l > 0) || !(v.a > 0)) continue;
-  t.price(v.l, v.a, v.b);
-  const sz = t.size(), st = t.stop();
-  const bm = /▸ ([a-z- ]+)/.exec(t.formula());
-  rows.push({ sym, atrPct: v.a / v.l * 100, size: sz, stop: st, beta: v.b,
-              bind: bm ? bm[1].trim() : '?',
-              stopPct: t.stopPctStated(), risk: t.riskStated() });
+function sweep() {
+  const out = [];
+  for (const [sym, v] of Object.entries(q)) {
+    if (!(v.l > 0) || !(v.a > 0)) continue;
+    t.price(v.l, v.a, v.b);
+    const sz = t.size(), st = t.stop();
+    const bm = /▸ ([a-z- ]+)/.exec(t.formula());
+    out.push({ sym, atrPct: v.a / v.l * 100, size: sz, stop: st, beta: v.b,
+               bind: bm ? bm[1].trim() : '?',
+               stopPct: t.stopPctStated(), risk: t.riskStated() });
+  }
+  return out;
 }
+const rows = sweep();
 console.log(`swept ${rows.length.toLocaleString()} tickers\n`);
 
 const uniq = new Set(rows.map(r => Math.round(r.size))).size;
@@ -61,9 +65,20 @@ ck('where ATR is the driving input, size falls as ATR rises', inv === 0,
 
 // The beta cap gets the check its own formula supports, which is stronger than an
 // ordering: size x beta must equal the exposure budget exactly.
-const betaexpct = +t.$('cfg-betaexpct').value;
+let betaexpct = +t.$('cfg-betaexpct').value;
+let betaRows = rows.filter(r => r.bind === 'beta cap' && r.beta > 0);
+if (betaRows.length === 0) {
+  // Which stocks the beta cap binds on depends on the live universe: in Dec 2026 none did at the default exposure,
+  // and this check failed as "0 measured-beta tickers". The formula is what is under test, so tighten the exposure
+  // until the cap binds somewhere instead of depending on market data.
+  for (const tighter of [10, 5, 2, 1]) {
+    t.set('cfg-betaexpct', String(tighter));
+    betaexpct = tighter;
+    betaRows = sweep().filter(r => r.bind === 'beta cap' && r.beta > 0);
+    if (betaRows.length) break;
+  }
+}
 const budget = CAP * betaexpct / 100;
-const betaRows = rows.filter(r => r.bind === 'beta cap' && r.beta > 0);
 // Tolerance scales with beta: size is read back from a display rounded to ₪1, so one
 // rounding unit becomes `beta` shekels once multiplied. A flat tolerance reads a high-beta
 // name as a breach - the same rounded-display trap documented in lib.js.
