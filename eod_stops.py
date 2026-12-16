@@ -491,6 +491,18 @@ def split_since(df: pd.DataFrame, start: pd.Timestamp | None) -> tuple[str, floa
     return (bad.index[0].date().isoformat(), float(bad.iloc[0])) if len(bad) else None
 
 
+def entry_fits_adjusted_history(df: pd.DataFrame, pos: Mapping[str, Any], tol: float = 0.05) -> bool:
+    """True when the saved entry price is on the same scale as Yahoo's split-adjusted history, i.e. the position was
+    already restated for the split (the portfolio bot adjusts its lots, and the sync copies them).  A pre-split entry
+    (for example $1,280 against adjusted bars below $240) sits far outside everything traded since the position opened.
+    The average of several buys always lies between the lowest low and the highest high of that period."""
+    window = df[df.index >= pd.Timestamp(str(pos["opened_at"])[:10])]
+    if window.empty:
+        return False
+    entry = float(pos["entry_price"])
+    return float(window["Low"].min()) * (1 - tol) <= entry <= float(window["High"].max()) * (1 + tol)
+
+
 def _breach(df: pd.DataFrame, prev_stop: float, since: pd.Timestamp | None) -> tuple[float, str] | None:
     """Lowest low on every bar the recorded stop was in force (after `since`; just the last bar
     when nothing is known), so a session missed by a failed run still reports its breach."""
@@ -561,7 +573,7 @@ def decide(
                      f"Its latest price is from {_d(df.index[-1].date().isoformat())}, older than the rest of the "
                      f"market, so I skipped it.")
     sp = split_since(df, pd.Timestamp(str(pos["opened_at"])[:10]))
-    if sp:
+    if sp and not entry_fits_adjusted_history(df, pos):
         return _skip(ticker, df, prev_stop,
                      f"It had a stock split on {_d(sp[0])}, so your saved prices no longer match. "
                      f"Update the position and set the stop again.")
@@ -958,6 +970,10 @@ def purge_position(conn: sqlite3.Connection, position_id: int) -> None:
     conn.execute("DELETE FROM eod_stop_state WHERE position_id = ?", (position_id,))
     conn.execute("DELETE FROM eod_stop_log WHERE position_id = ?", (position_id,))
     conn.execute("DELETE FROM eod_holds WHERE position_id = ?", (position_id,))
+    try:
+        conn.execute("DELETE FROM post_close_stop_updates WHERE position_id = ?", (position_id,))
+    except sqlite3.OperationalError:               # the older post-close engine's table may not exist in a fresh database
+        pass
 
 
 # ------------------------------------------------------------------- holding on purpose

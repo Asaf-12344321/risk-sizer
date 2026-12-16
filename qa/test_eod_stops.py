@@ -110,16 +110,35 @@ class DecisionTests(unittest.TestCase):
         df.iloc[-1, df.columns.get_loc("Volume")] = 0
         self.assertEqual(e.decide("X", df, self.pos, 60.0, self.st).action, "SKIP")
 
+    def split_df(self):
+        """Yahoo after a 4-for-1 split: history is rewritten, so the series stays continuous in today's dollars."""
+        df = self.df.copy()
+        df["Stock Splits"] = 0.0
+        df.iloc[-10, df.columns.get_loc("Stock Splits")] = 4.0
+        return df
+
     def test_split_since_entry_is_skipped_never_a_false_breach(self):
         df = self.df.copy()
         df["Stock Splits"] = 0.0
         df.iloc[-10, df.columns.get_loc("Stock Splits")] = 4.0
-        pre = df.index < df.index[-10]
-        df.loc[pre, ["Open", "High", "Low", "Close"]] /= 4      # Yahoo rewrites history on a split
-        prev = float(self.df["Close"].iloc[-1]) * 0.9           # recorded in pre-split dollars
-        d = e.decide("X", df, self.pos, prev, self.st)
+        old_dollars = dict(self.pos, entry_price=self.pos["entry_price"] * 4)      # saved before the split
+        prev = float(self.df["Close"].iloc[-1]) * 0.9 * 4
+        d = e.decide("X", self.split_df(), old_dollars, prev, self.st)
         self.assertEqual(d.action, "SKIP")
         self.assertIn("stock split", d.reasons[0])
+
+    def test_a_position_already_restated_for_the_split_is_not_skipped(self):
+        # The portfolio bot adjusts its lots (shares x4, price /4) and the sync copies them: entry is in post-split dollars.
+        d = e.decide("X", self.split_df(), self.pos, 0.0, self.st)
+        self.assertNotEqual(d.action, "SKIP")
+        self.assertTrue(e.entry_fits_adjusted_history(self.split_df(), self.pos))
+        self.assertFalse(e.entry_fits_adjusted_history(self.split_df(), dict(self.pos, entry_price=self.pos["entry_price"] * 4)))
+
+    def test_an_average_entry_between_two_buys_fits(self):
+        df = self.split_df()
+        lo, hi = float(df["Low"].tail(40).min()), float(df["High"].tail(40).max())
+        pos = dict(self.pos, entry_price=(lo + hi) / 2, opened_at=str(df.index[-40].date()))
+        self.assertTrue(e.entry_fits_adjusted_history(df, pos))
 
     def test_split_before_entry_is_ignored(self):
         df = self.df.copy()
@@ -548,12 +567,13 @@ class Pipeline(unittest.TestCase):
 
     # --- split
     def test_split_is_reported_as_skip_end_to_end(self):
-        df = self.climber.copy()
+        df = self.climber.copy()                                   # Yahoo after the split: history rewritten, continuous
         df["Stock Splits"] = 0.0
         df.iloc[-10, df.columns.get_loc("Stock Splits")] = 4.0
-        df.loc[df.index < df.index[-10], ["Open", "High", "Low", "Close"]] /= 4
-        p = self.add("ZZZ", self.climber)
-        e.seed_stop(self.path, p["id"], "ZZZ", float(self.climber["Close"].iloc[-1]) * 0.9, "STRUCTURAL")
+        pre_split = self.climber.copy()                            # what the position was saved with: 4x dollars
+        pre_split[["Open", "High", "Low", "Close"]] *= 4
+        p = self.add("ZZZ", pre_split)
+        e.seed_stop(self.path, p["id"], "ZZZ", float(pre_split["Close"].iloc[-1]) * 0.9, "STRUCTURAL")
         before = self.state()
         decisions, _ = self.go({"*": df})
         self.assertEqual(decisions[0].action, "SKIP")
@@ -1139,3 +1159,19 @@ class ChartPipeline(Pipeline):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PurgeTests(unittest.TestCase):
+    def test_deleting_a_position_also_drops_its_post_close_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "p.db")
+            db = Database(db_path)
+            db.initialize()
+            pos = db.create_active(dict(ticker="OLD", entry_price=10.0, atr=1.0, quantity=1.0, value_ils=100.0,
+                                        currency="USD", fx_to_ils=3.2, opened_at="2026-10-01"))
+            with sqlite3.connect(db_path) as c:
+                c.execute("INSERT INTO post_close_stop_updates (position_id, as_of_session, engine_version, source_hash, payload_json, created_at) "
+                          "VALUES (?, '2026-12-03', 'v', 'h', '{}', 'x')", (pos["id"],))
+            self.assertTrue(db.delete_active(pos["id"], after_delete=e.purge_position))
+            with sqlite3.connect(db_path) as c:
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM post_close_stop_updates WHERE position_id = ?", (pos["id"],)).fetchone()[0], 0)
